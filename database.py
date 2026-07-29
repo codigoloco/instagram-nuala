@@ -1,5 +1,6 @@
 import sqlite3
 from datetime import datetime
+from contextlib import contextmanager
 
 class DatabaseManager:
     """
@@ -10,14 +11,18 @@ class DatabaseManager:
         self.db_path = db_path
         self.initDatabase()
 
+    @contextmanager
     def getConnection(self):
         """
-        Obtiene una conexion a la base de datos.
+        Obtiene una conexion gestora a la base de datos que se cierra al finalizar.
         :return Connection objeto de conexion sqlite3
         """
         connection = sqlite3.connect(self.db_path)
         connection.row_factory = sqlite3.Row
-        return connection
+        try:
+            yield connection
+        finally:
+            connection.close()
 
     def initDatabase(self):
         """
@@ -92,6 +97,24 @@ class DatabaseManager:
         except sqlite3.IntegrityError:
             return False
 
+    def accountExists(self, username, url):
+        """
+        Verifica si ya existe una cuenta registrada con el mismo username O la misma URL.
+        :param username nombre de usuario
+        :param url enlace del perfil
+        :return bool True si existe en la BD, False si no existe
+        """
+        if not username or not url:
+            return False
+
+        with self.getConnection() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT id FROM accounts WHERE LOWER(username) = LOWER(?) OR LOWER(url) = LOWER(?)",
+                (username.strip(), url.strip())
+            )
+            return cursor.fetchone() is not None
+
     def deleteAccount(self, account_id):
         """
         Elimina una cuenta registrada de la base de datos.
@@ -104,14 +127,25 @@ class DatabaseManager:
             conn.commit()
             return True
 
-    def getAccounts(self):
+    def getAccounts(self, search_term=None):
         """
-        Obtiene la lista de todas las cuentas registradas.
-        :return list lista de diccionarios con la informacion de las cuentas
+        Obtiene la lista de todas las cuentas registradas con opción de filtrado por coincidencia / similitud.
+        :param search_term término opcional de búsqueda
+        :return list lista de diccionarios con la información de las cuentas
         """
+        query = "SELECT * FROM accounts"
+        params = []
+
+        if search_term and search_term.strip():
+            term = f"%{search_term.strip()}%"
+            query += " WHERE username LIKE ? OR description LIKE ? OR url LIKE ?"
+            params.extend([term, term, term])
+
+        query += " ORDER BY username ASC"
+
         with self.getConnection() as conn:
             cursor = conn.cursor()
-            cursor.execute("SELECT * FROM accounts ORDER BY username ASC")
+            cursor.execute(query, params)
             rows = cursor.fetchall()
             return [dict(row) for row in rows]
 
@@ -224,3 +258,145 @@ class DatabaseManager:
             cursor.execute("UPDATE scraping_history SET is_active = 0")
             conn.commit()
             return True
+
+    def getFollowersHistoryFiltered(self, start_date=None, end_date=None, account_id=None):
+        """
+        Obtiene el historial de seguidores filtrado por rango de fechas y opcionalmente por cuenta.
+        :param start_date fecha inicial ('YYYY-MM-DD')
+        :param end_date fecha final ('YYYY-MM-DD')
+        :param account_id identificador opcional de la cuenta
+        :return list lista de diccionarios con fecha, username, followers_count y status
+        """
+        query = """
+            SELECT h.id, h.date, h.followers_count, h.status, a.username, a.id as account_id
+            FROM scraping_history h
+            LEFT JOIN accounts a ON h.account_id = a.id
+            WHERE h.is_active = 1 AND h.status = 'success'
+        """
+        params = []
+
+        if start_date:
+            query += " AND date(h.date) >= date(?)"
+            params.append(start_date)
+
+        if end_date:
+            query += " AND date(h.date) <= date(?)"
+            params.append(end_date)
+
+        if account_id:
+            query += " AND h.account_id = ?"
+            params.append(account_id)
+
+        query += " ORDER BY h.id ASC"
+
+        with self.getConnection() as conn:
+            cursor = conn.cursor()
+            cursor.execute(query, params)
+            rows = cursor.fetchall()
+            return [dict(row) for row in rows]
+
+    def getExtendedScrapingHistory(self, search_term=None, status_filter=None):
+        """
+        Obtiene el historial completo de scraping con opciones de filtrado.
+        :param search_term término de búsqueda por nombre de cuenta
+        :param status_filter filtro de estado ('success', 'failed' o 'all')
+        :return list lista de diccionarios con el historial de scraping
+        """
+        query = """
+            SELECT h.id, h.date, h.followers_count, h.following_count, h.posts_count, h.status, a.username
+            FROM scraping_history h
+            LEFT JOIN accounts a ON h.account_id = a.id
+            WHERE h.is_active = 1
+        """
+        params = []
+
+        if search_term:
+            query += " AND a.username LIKE ?"
+            params.append(f"%{search_term}%")
+
+        if status_filter and status_filter.lower() != "all":
+            query += " AND h.status = ?"
+            params.append(status_filter.lower())
+
+        query += " ORDER BY h.id DESC"
+
+        with self.getConnection() as conn:
+            cursor = conn.cursor()
+            cursor.execute(query, params)
+            rows = cursor.fetchall()
+            return [dict(row) for row in rows]
+
+    def getDailyFollowersHistory(self, start_date=None, end_date=None, account_id=None, search_term=None):
+        """
+        Obtiene el historial de seguidores consolidado por día único.
+        Si account_id es None (Todas las cuentas), calcula la SUMA TOTAL de seguidores por día.
+        Si account_id tiene valor, filtra la serie específica de esa cuenta.
+        Soporta filtro por similitud en search_term.
+        """
+        if account_id:
+            query = """
+                SELECT h.id, date(h.date) as date, h.followers_count, h.status, a.username, a.id as account_id
+                FROM scraping_history h
+                INNER JOIN (
+                    SELECT MAX(id) as max_id
+                    FROM scraping_history
+                    WHERE is_active = 1 AND status = 'success' AND account_id = ?
+                    GROUP BY date(date), account_id
+                ) latest ON h.id = latest.max_id
+                LEFT JOIN accounts a ON h.account_id = a.id
+                WHERE h.is_active = 1 AND h.status = 'success'
+            """
+            params = [account_id]
+            if start_date:
+                query += " AND date(h.date) >= date(?)"
+                params.append(start_date)
+            if end_date:
+                query += " AND date(h.date) <= date(?)"
+                params.append(end_date)
+            query += " ORDER BY date(h.date) ASC"
+        else:
+            # Todas las cuentas (o filtro por similitud): agrupar por día y sumar la última lectura diaria
+            query = """
+                SELECT 
+                    sub.day_date as date,
+                    SUM(sub.followers_count) as followers_count,
+                    'Todas las Cuentas' as username,
+                    0 as account_id
+                FROM (
+                    SELECT 
+                        date(h.date) as day_date,
+                        h.followers_count
+                    FROM scraping_history h
+                    INNER JOIN (
+                        SELECT MAX(id) as max_id
+                        FROM scraping_history
+                        WHERE is_active = 1 AND status = 'success'
+                        GROUP BY date(date), account_id
+                    ) latest ON h.id = latest.max_id
+                    LEFT JOIN accounts a ON h.account_id = a.id
+                    WHERE h.is_active = 1 AND h.status = 'success'
+            """
+            params = []
+            if search_term and search_term.strip():
+                term = f"%{search_term.strip()}%"
+                query += " AND (a.username LIKE ? OR a.description LIKE ?)"
+                params.extend([term, term])
+
+            if start_date:
+                query += " AND date(h.date) >= date(?)"
+                params.append(start_date)
+            if end_date:
+                query += " AND date(h.date) <= date(?)"
+                params.append(end_date)
+
+            query += """
+                ) sub
+                GROUP BY sub.day_date
+                ORDER BY sub.day_date ASC
+            """
+
+        with self.getConnection() as conn:
+            cursor = conn.cursor()
+            cursor.execute(query, params)
+            rows = cursor.fetchall()
+            return [dict(row) for row in rows]
